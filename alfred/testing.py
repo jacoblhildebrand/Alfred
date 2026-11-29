@@ -52,13 +52,14 @@ class FakeChannel:
         self._answers = list(answers or [])
         self._delay = delay
         self.texts: list[tuple[str, Urgency]] = []
+        self.voices: list[tuple[bytes, str]] = []
         self.approvals: list[ApprovalRequest] = []
 
     async def send_text(self, text: str, urgency: Urgency = Urgency.NORMAL) -> None:
         self.texts.append((text, urgency))
 
     async def send_voice(self, audio: bytes, mime: str) -> None:
-        pass
+        self.voices.append((audio, mime))
 
     async def request_approval(self, req: ApprovalRequest) -> str:
         self.approvals.append(req)
@@ -102,3 +103,27 @@ class FakeTool:
         if isinstance(self._result, Exception):
             raise self._result
         return self._result
+
+
+class FakeSTT:
+    def __init__(self, text: str = "hello", error: Exception | None = None) -> None:
+        self.text, self.error = text, error
+        self.calls: list[tuple[bytes, str]] = []
+
+    async def transcribe(self, audio: bytes, mime: str = "audio/ogg") -> str:
+        self.calls.append((audio, mime))
+        if self.error:
+            raise self.error
+        return self.text
+
+
+class FakeTTS:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.spoken: list[str] = []
+
+    async def synthesize(self, text: str) -> tuple[bytes, str]:
+        self.spoken.append(text)
+        if self.error:
+            raise self.error
+        return b"AUDIO", "audio/ogg"

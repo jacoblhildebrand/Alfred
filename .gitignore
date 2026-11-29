@@ -3,3 +3,5 @@ __pycache__/
 alfred_state.json
 alfred_state.json.*
 .env
+voices/
+alfred_voice.*
