@@ -65,6 +65,15 @@ class HardLimits(unittest.TestCase):
         self.assertEqual(engine.decide(call(path="/home/u/secret"), s, c), K)
         self.assertEqual(engine.decide(call(path="/home/u/secret-notes/a.txt"), s, c), A)
 
+    def test_a_blocked_email_domain_covers_every_address_at_that_domain(self):
+        c = ctx(Autonomy.FULL_AUTO, blocked_targets={"@competitor.example"})
+        s = spec(RiskTier.EXTERNAL)
+        for target, expected in [("anyone@competitor.example", K), ("ANYONE@Competitor.Example", K),
+                                 ("anyone@notcompetitor.example", A), ("anyone@mail.competitor.example", A),
+                                 ("competitor.example@gmail.com", A)]:
+            with self.subTest(target=target):
+                self.assertEqual(engine.decide(call(to=target), s, c), expected)
+
     def test_empty_blocked_entry_is_ignored(self):
         c = ctx(Autonomy.FULL_AUTO, blocked_targets={""})
         self.assertEqual(engine.decide(call(path="/anything"), spec(RiskTier.REVERSIBLE), c), A)

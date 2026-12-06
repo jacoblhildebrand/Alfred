@@ -82,9 +82,9 @@ def _clean(value: str, limit: int = 200) -> str:
     return _CONTROL_CHARS.sub(" ", value).strip()[:limit]
 
 
-def _header(msg: Any, name: str) -> str:
+def _header(msg: Any, name: str, limit: int = 200) -> str:
     try:
-        return _clean(str(msg.get(name, "") or ""))
+        return _clean(str(msg.get(name, "") or ""), limit)
     except Exception:  # malformed headers must not break listing
         return ""
 
@@ -264,6 +264,34 @@ class ImapClient:
                 "body": body,
                 "attachments": attachments,
                 "flags": injection_flags(subject, body),
+            }
+        finally:
+            self._close(conn)
+
+    def reply_context(self, uid: str) -> dict[str, Any]:
+        """Everything needed to write a reply: the headers that decide who it goes to and
+        whether replying is appropriate, plus the original text for quoting. Read-only."""
+        if not _UID.fullmatch(uid or ""):
+            raise MailError(f"invalid uid {uid!r}")
+        conn = self._open()
+        try:
+            data = self._uid(conn, "FETCH", uid, "(BODY.PEEK[])")
+            raw = next((item[1] for item in data if isinstance(item, tuple)), None)
+            if raw is None:
+                raise MailError(f"no message with uid {uid}")
+            msg = message_from_bytes(raw, policy=policy.default)
+            return {
+                "uid": uid,
+                "from": _header(msg, "From"),
+                "reply_to": _header(msg, "Reply-To"),
+                "subject": _header(msg, "Subject"),
+                "date": _header(msg, "Date"),
+                "message_id": _header(msg, "Message-ID", 500),
+                "references": _header(msg, "References", 2000),
+                "auto_submitted": _header(msg, "Auto-Submitted"),
+                "precedence": _header(msg, "Precedence"),
+                "list_id": _header(msg, "List-Id"),
+                "body": _body_text(msg, 4000),
             }
         finally:
             self._close(conn)

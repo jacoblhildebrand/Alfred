@@ -1,22 +1,14 @@
 """
-Watch your real inbox with Alfred's triage. Read-only: nothing is sent, marked as
-read, moved or deleted. Notifications print in this terminal until the Telegram
-channel exists.
+Watch your real inbox with Alfred's triage. Read-only: nothing is sent, marked as read, moved
+or deleted. Notifications print in this terminal (no Telegram needed).
 
     py run_monitor.py --once                  # one pass, then exit (try this first)
-    py run_monitor.py                         # keep watching, poll every 5 minutes
+    py run_monitor.py                         # keep watching
     py run_monitor.py --digest-now --once     # also send the daily digest right now
 
-Useful options:
-    --model qwen3.8:27b        which Ollama model to use for triage
-    --backlog 3                on the first run, also triage the 3 newest existing unread emails
-    --vip boss@corp.com        always notify about this sender (repeatable; "@corp.com" = whole domain)
-    --ignore @promo.example    never bother me about this sender (repeatable)
-    --quiet 22:00-07:00        hold non-urgent notifications overnight
-    --context "I'm a student; emails about classes and deadlines matter"
-
-Needs the ALFRED_IMAP_* environment variables (see check_email.py) and a running
-Ollama. State (which emails were already handled) is kept in alfred_state.json.
+Uses the same settings file and flags as run_alfred.py (see --help); only the email and model
+settings matter here. Needs the ALFRED_IMAP_* environment variables (see check_email.py)
+and a running Ollama.
 """
 import argparse
 import asyncio
@@ -24,60 +16,38 @@ import logging
 from datetime import time
 
 from alfred.channels.cli import CliChannel
+from alfred.core.config import add_config_arguments
 from alfred.core.state import StateStore
 from alfred.providers.openai_compat import OpenAICompatProvider
 from alfred.skills.email_imap import EmailConfig, ImapClient
-from alfred.skills.email_imap.monitor import EmailMonitor, MonitorConfig
-from alfred.skills.email_imap.triage import TriageRules, Triager
+from alfred.skills.email_imap.monitor import EmailMonitor
+from alfred.skills.email_imap.triage import Triager
+from alfred.wiring import load_settings_or_exit, monitor_config, triage_rules
 from smoke_test import preflight
-
-
-def hhmm(text: str) -> time:
-    hour, minute = text.split(":")
-    return time(int(hour), int(minute))
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("--model", default="qwen3.8:27b")
-    ap.add_argument("--base-url", default="http://localhost:11434/v1")
     ap.add_argument("--once", action="store_true")
-    ap.add_argument("--digest-now", action="store_true")
-    ap.add_argument("--interval", type=float, default=300.0, help="seconds between polls")
-    ap.add_argument("--backlog", type=int, default=0)
-    ap.add_argument("--vip", action="append", default=[])
-    ap.add_argument("--ignore", action="append", default=[])
-    ap.add_argument("--quiet", help="e.g. 22:00-07:00")
-    ap.add_argument("--digest-at", default="08:00")
-    ap.add_argument("--context", default="")
-    ap.add_argument("--state", default="alfred_state.json")
+    ap.add_argument("--digest-now", action="store_true", help="ignore the digest time and quiet hours")
+    add_config_arguments(ap)
     args = ap.parse_args()
-
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+
+    cfg = load_settings_or_exit(args).config
     try:
         email_config = EmailConfig.from_env()
     except ValueError as exc:
         raise SystemExit(f"{exc}\nSee check_email.py for how to set them.")
-    preflight(args.base_url, args.model)
+    preflight(cfg.model.base_url, cfg.model.name)
 
-    quiet = None
-    if args.quiet:
-        start, end = args.quiet.split("-")
-        quiet = (hhmm(start), hhmm(end))
-    config = MonitorConfig(
-        poll_interval_s=args.interval, first_run_backlog=args.backlog,
-        quiet_hours=quiet, digest_at=hhmm(args.digest_at),
-    )
+    config = monitor_config(cfg)
     if args.digest_now:
         config.digest_at, config.quiet_hours = time(0, 0), None
-
     monitor = EmailMonitor(
         ImapClient(email_config),
-        Triager(
-            OpenAICompatProvider(args.model, base_url=args.base_url),
-            TriageRules(set(args.vip), set(args.ignore), args.context),
-        ),
-        CliChannel(), StateStore(args.state), config,
+        Triager(OpenAICompatProvider(cfg.model.name, base_url=cfg.model.base_url), triage_rules(cfg)),
+        CliChannel(), StateStore(cfg.paths.state_file), config,
     )
 
     async def run() -> None:
@@ -86,7 +56,7 @@ def main() -> None:
             await monitor.maybe_send_digest()
             print(f"\nTriaged {len(done)} new email(s).")
         else:
-            print(f"Watching {monitor.client.mailbox_id} every {args.interval:.0f}s. Ctrl+C to stop.")
+            print(f"Watching {monitor.client.mailbox_id} every {config.poll_interval_s:.0f}s. Ctrl+C to stop.")
             await monitor.run_forever(asyncio.Event())
 
     try:

@@ -1,0 +1,62 @@
+# Alfred settings.
+# Create your own copy with:  py run_alfred.py --init-config      (writes alfred.toml here)
+# Check it any time with:     py run_alfred.py --check-config
+#
+# PASSWORDS AND TOKENS DO NOT GO IN THIS FILE. Set them as environment variables instead:
+#   ALFRED_IMAP_HOST / ALFRED_IMAP_USER / ALFRED_IMAP_PASSWORD       (your mailbox)
+#   ALFRED_TELEGRAM_TOKEN / ALFRED_TELEGRAM_CHAT_ID                  (your Telegram bot)
+#   optional: ALFRED_SMTP_HOST / ALFRED_SMTP_PORT / ALFRED_FROM_ADDRESS
+#
+# Command-line flags (py run_alfred.py --help) override this file; this file overrides the defaults.
+# Relative file paths below are relative to this file.
+
+[model]
+name = "qwen3.8:27b"                     # any model your server offers; see: ollama list
+base_url = "http://localhost:11434/v1"   # Ollama's default address
+
+[autonomy]
+# How much Alfred does without asking first:
+#   ask_everything  approve every action, even reading
+#   ask_external    reading and drafting are free; anything sent to other people asks first
+#   act_then_tell   does it, then tells you
+#   full_auto       does everything within the hard limits below
+# NOTE: anything that involves email content (so every reply) is treated as untrusted and
+# ALWAYS asks for your approval, whatever this is set to. That is deliberate.
+default = "ask_external"
+
+[autonomy.domains]
+# Different rules for different kinds of tools. Built-in domains: email, general. For example:
+# email = "ask_everything"
+
+[limits]
+max_sends_per_hour = 5
+max_sends_per_day = 20
+never_email = []                         # addresses or whole domains: ["boss@corp.example", "@competitor.example"]
+approval_timeout_seconds = 300           # no answer within this time counts as "no"
+max_steps = 8                            # tool calls Alfred may chain for one request
+
+[email]
+poll_interval_seconds = 300
+backlog = 0                              # on the very first run, also triage this many existing unread emails
+vip = []                                 # always tell me about these: ["boss@corp.example", "@school.edu"]
+ignore = []                              # never bother me about these: ["@promo.example"]
+# quiet_hours = "22:00-07:00"            # hold non-urgent notifications overnight
+digest_at = "08:00"                      # when the daily digest of FYI emails arrives
+context = ""                             # notes for the model, e.g. "I'm a student; class emails matter."
+enable_replies = false                   # let Alfred reply to emails (you approve each one in Telegram)
+from_name = ""                           # your name on replies
+signature = ""                           # text under replies; use triple quotes for several lines
+
+[telegram]
+drop_backlog_on_start = true             # ignore messages sent while Alfred was switched off
+
+[voice]
+# stt_model = "small"                    # understand voice notes (a faster-whisper model name)
+stt_device = "auto"                      # auto | cpu | cuda   (use cpu if your GPU memory is full)
+# stt_language = "en"
+# tts_model = "voices/en_US-lessac-medium.onnx"   # speak replies with this Piper voice
+#   (on Windows write paths with forward slashes, C:/voices/a.onnx, or in 'single quotes')
+replies = "mirror"                       # mirror: voice note in, voice reply out | always | never
+
+[paths]
+state_file = "alfred_state.json"

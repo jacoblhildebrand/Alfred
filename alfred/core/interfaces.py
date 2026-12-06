@@ -75,11 +75,30 @@ class ToolResult:
     untrusted: bool = False         # True if data came from outside (emails, web)
 
 
+class ToolRejected(Exception):
+    """Raised by a tool's prepare() when it will not do this. The message goes to the model."""
+
+
+@dataclass
+class Prepared:
+    """What a tool says about a call BEFORE it runs.
+
+    summary      exactly what will happen, in words the user can check (shown in the approval)
+    policy_args  facts the tool worked out itself, such as {"to": address}, so the policy
+                 engine can check them (blocked list, spend cap) even though the model never
+                 supplied them
+    """
+    summary: str
+    policy_args: dict[str, Any] = field(default_factory=dict)
+
+
 @runtime_checkable
 class Tool(Protocol):
     spec: ToolSpec
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult: ...
+
+    # Optional: async def prepare(self, arguments) -> Prepared   (may raise ToolRejected)
 
 
 class SkillRegistry(Protocol):

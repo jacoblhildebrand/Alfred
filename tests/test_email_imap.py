@@ -13,10 +13,12 @@ from alfred.skills.email_imap import EmailConfig, ImapClient, MailError, registe
 from alfred.skills.email_imap.client import injection_flags
 
 
-def make_msg(subject, body="hello", sender="Sam <sam@example.com>", html=None, attachments=()):
+def make_msg(subject, body="hello", sender="Sam <sam@example.com>", html=None, attachments=(), headers=None):
     m = EmailMessage()
     m["From"], m["To"], m["Subject"] = sender, "me@example.com", subject
     m["Date"] = "Mon, 23 Nov 2026 09:00:00 -0700"
+    for name, value in (headers or {}).items():
+        m[name] = value
     if html and not body:
         m.set_content(html, subtype="html")
     else:

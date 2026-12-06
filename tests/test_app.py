@@ -1,7 +1,7 @@
 """Chat glue tests: your messages become tasks, replies go back out."""
 import unittest
 
-from alfred.app import GREETING, handle_inbound, serve_chat
+from alfred.app import GREETING, REPLY_GREETING, handle_inbound, serve_chat
 from alfred.core.audit import InMemoryAuditLog
 from alfred.core.interfaces import Inbound, Urgency
 from alfred.core.orchestrator import Orchestrator, OrchestratorConfig
@@ -57,6 +57,13 @@ class Handling(unittest.IsolatedAsyncioTestCase):
             await handle_inbound(Inbound(text=command), orch, channel)
         self.assertEqual(sent(channel), [GREETING, GREETING])
         self.assertEqual(provider.seen, [])
+
+    async def test_help_mentions_replying_only_when_it_is_enabled(self):
+        orch, _, channel = setup([], [FakeTool("email.read")])
+        await handle_inbound(Inbound(text="/help"), orch, channel)
+        orch, _, channel2 = setup([], [FakeTool("email.read"), FakeTool("email.reply")])
+        await handle_inbound(Inbound(text="/help"), orch, channel2)
+        self.assertEqual((sent(channel), sent(channel2)), ([GREETING], [REPLY_GREETING]))
 
     async def test_model_down_gets_a_specific_message(self):
         class Down(FakeProvider):

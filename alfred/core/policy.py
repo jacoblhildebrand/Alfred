@@ -51,7 +51,8 @@ def _targets(call: ToolCall) -> list[str]:
 
 
 def _is_blocked(target: str, blocked: set[str]) -> bool:
-    """Exact match, or the target sits inside a blocked folder.
+    """Exact match, a whole email domain ("@example.com" blocks anyone at exactly that
+    domain, not its subdomains), or the target sits inside a blocked folder.
 
     NOTE: this is string matching only. Skills that take file paths must
     resolve them (realpath) and skills that take email addresses must strip
@@ -61,6 +62,10 @@ def _is_blocked(target: str, blocked: set[str]) -> bool:
     for entry in blocked:
         b = entry.strip().lower()
         if not b:
+            continue
+        if b.startswith("@"):
+            if t.endswith(b):
+                return True
             continue
         if t == b or t.startswith(b.rstrip("/") + "/"):
             return True

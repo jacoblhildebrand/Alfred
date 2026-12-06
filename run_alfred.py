@@ -1,74 +1,63 @@
 """
-Run Alfred: watches your inbox and messages you on Telegram, and answers your
-questions about your mail. Read-only: Alfred cannot send, delete or change anything yet.
+Run Alfred: watches your inbox and messages you on Telegram, answers questions about your
+mail, and (if you turn it on) drafts replies that you approve before anything is sent.
 
-    py run_alfred.py                    # start (Ctrl+C to stop)
-    py run_alfred.py --backlog 3        # on the very first run, also triage your 3 newest unread emails
-    py run_alfred.py --stt-model small --tts-model C:\\voices\\en_US-lessac-medium.onnx
-                                        # + understand voice notes and answer them out loud
+    py run_alfred.py --init-config     # write a commented alfred.toml here, then edit it
+    py run_alfred.py --check-config    # validate the settings and your setup, then exit
+    py run_alfred.py                   # start (Ctrl+C to stop)
 
-Needs, in the same PowerShell window:
+All the options live in alfred.toml (run --init-config to see them, with explanations).
+Flags like --model or --autonomy override the file for one run; see --help.
+
+Credentials are never kept in the settings file. Set them as environment variables:
     ALFRED_IMAP_HOST / ALFRED_IMAP_USER / ALFRED_IMAP_PASSWORD   (see check_email.py)
     ALFRED_TELEGRAM_TOKEN / ALFRED_TELEGRAM_CHAT_ID              (see telegram_setup.py)
-and a running Ollama with your model pulled.
+and have Ollama running with your model pulled.
 
-Rules for what interrupts you:
-    --vip boss@corp.com        always tell me about this sender (repeatable; "@corp.com" = whole domain)
-    --ignore @promo.example    never bother me about this sender (repeatable)
-    --quiet 22:00-07:00        hold non-urgent notifications overnight
-    --context "I'm a student; emails about classes and deadlines matter"
-
-Voice (optional; see requirements-voice.txt and voice_check.py to try it first):
-    --stt-model small          understand voice notes (faster-whisper model: tiny, base, small, medium...)
-    --stt-device cpu           run speech recognition on the CPU if your GPU memory is full (auto|cpu|cuda)
-    --stt-language en          skip language detection
-    --tts-model PATH.onnx      answer out loud with this Piper voice
-    --voice-replies mirror     mirror (default): voice note -> voice reply; always; never
-
-Privacy: Telegram bot chats are not end-to-end encrypted. Notifications contain the
-sender, subject and a short summary of each email, and they pass through Telegram's servers.
+Privacy: Telegram bot chats are not end-to-end encrypted. Notifications contain the sender,
+subject and a short summary of each email, and they pass through Telegram's servers.
 """
 import argparse
 import asyncio
 import logging
-from datetime import time
 
-from alfred.app import VOICE_MODES, serve_chat
-from alfred.channels.telegram import TelegramChannel, TelegramConfig, TelegramError
+from alfred.app import serve_chat
+from alfred.channels.telegram import TelegramChannel, TelegramError
 from alfred.core.audit import InMemoryAuditLog
-from alfred.core.interfaces import Autonomy, Urgency
-from alfred.core.orchestrator import Orchestrator, OrchestratorConfig
+from alfred.core.config import AlfredConfig, add_config_arguments
+from alfred.core.interfaces import Urgency
+from alfred.core.orchestrator import Orchestrator
 from alfred.core.policy import DefaultPolicyEngine
 from alfred.core.registry import Registry
 from alfred.core.state import StateStore
 from alfred.providers.openai_compat import OpenAICompatProvider
 from alfred.skills.email_imap import EmailConfig, ImapClient, register
-from alfred.skills.email_imap.monitor import EmailMonitor, MonitorConfig
-from alfred.skills.email_imap.triage import TriageRules, Triager
+from alfred.skills.email_imap.monitor import EmailMonitor
+from alfred.skills.email_imap.triage import Triager
+from alfred.skills.email_reply import register as register_reply
 from alfred.speech import SpeechError
+from alfred.wiring import (
+    load_settings_or_exit,
+    make_voice,
+    monitor_config,
+    orchestrator_config,
+    send_limits,
+    smtp_config,
+    telegram_config,
+    triage_rules,
+    unknown_domains,
+)
 from smoke_test import preflight
 
 
-def hhmm(text: str) -> time:
-    hour, minute = text.split(":")
-    return time(int(hour), int(minute))
-
-
-async def run(args: argparse.Namespace, email_config: EmailConfig, tg_config: TelegramConfig) -> None:
-    channel = TelegramChannel(tg_config)
+async def run(cfg: AlfredConfig, email_config: EmailConfig) -> None:
+    channel = TelegramChannel(telegram_config(cfg))
     try:
         print(f"Telegram OK (@{await channel.verify()}).")
     except TelegramError as exc:
         raise SystemExit(f"Telegram problem: {exc}")
 
-    stt = tts = None
-    if args.stt_model:
-        from alfred.speech.stt_whisper import WhisperSTT
-        stt = WhisperSTT(args.stt_model, device=args.stt_device, language=args.stt_language)
-    if args.tts_model:
-        from alfred.speech.encode import OpusEncodingTTS
-        from alfred.speech.tts_piper import PiperTTS
-        tts = OpusEncodingTTS(PiperTTS(args.tts_model))
+    stt, tts = make_voice(cfg)
     try:
         for engine in (stt, tts):
             if engine is not None:
@@ -77,32 +66,34 @@ async def run(args: argparse.Namespace, email_config: EmailConfig, tg_config: Te
     except SpeechError as exc:
         raise SystemExit(f"Speech problem: {exc}")
 
-    provider = OpenAICompatProvider(args.model, base_url=args.base_url)
+    provider = OpenAICompatProvider(cfg.model.name, base_url=cfg.model.base_url)
+    store = StateStore(cfg.paths.state_file)
     registry = Registry()
     register(registry, email_config)
-    orchestrator = Orchestrator(
-        provider, channel, registry, DefaultPolicyEngine(), InMemoryAuditLog(),
-        OrchestratorConfig(autonomy=Autonomy(args.autonomy)),
-    )
+    if cfg.email.enable_replies:
+        try:
+            smtp = smtp_config(cfg, email_config)
+        except ValueError as exc:
+            raise SystemExit(f"Can't enable replies: {exc}")
+        register_reply(registry, email_config, smtp, store, send_limits(cfg))
+        limits = send_limits(cfg)
+        print(f"Replies enabled (from {smtp.from_address}, via {smtp.host}). "
+              f"Limits: {limits.per_hour}/hour, {limits.per_day}/day.")
+    for domain in unknown_domains(cfg, registry):
+        print(f"Note: [autonomy.domains] {domain} doesn't match any tool "
+              f"(known: {', '.join(sorted({s.domain for s in registry.specs()}))}).")
 
-    quiet = None
-    if args.quiet:
-        start, end = args.quiet.split("-")
-        quiet = (hhmm(start), hhmm(end))
+    orchestrator = Orchestrator(provider, channel, registry, DefaultPolicyEngine(), InMemoryAuditLog(),
+                                orchestrator_config(cfg))
     client = ImapClient(email_config)
-    monitor = EmailMonitor(
-        client,
-        Triager(provider, TriageRules(set(args.vip), set(args.ignore), args.context)),
-        channel, StateStore(args.state),
-        MonitorConfig(poll_interval_s=args.interval, first_run_backlog=args.backlog,
-                      quiet_hours=quiet, digest_at=hhmm(args.digest_at)),
-    )
+    monitor = EmailMonitor(client, Triager(provider, triage_rules(cfg)), channel, store, monitor_config(cfg))
 
     stop = asyncio.Event()
     print(f"Watching {client.mailbox_id}. Message your bot on Telegram any time. Ctrl+C to stop.")
     await channel.send_text(f"Alfred is online and watching {client.mailbox_id}.", Urgency.LOW)
     try:
-        await asyncio.gather(monitor.run_forever(stop), serve_chat(channel, orchestrator, stt, tts, args.voice_replies))
+        await asyncio.gather(monitor.run_forever(stop),
+                             serve_chat(channel, orchestrator, stt, tts, cfg.voice.replies))
     finally:
         stop.set()
         await channel.close()
@@ -110,33 +101,20 @@ async def run(args: argparse.Namespace, email_config: EmailConfig, tg_config: Te
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("--model", default="qwen3.8:27b")
-    ap.add_argument("--base-url", default="http://localhost:11434/v1")
-    ap.add_argument("--autonomy", choices=[a.value for a in Autonomy], default=Autonomy.ASK_EXTERNAL.value)
-    ap.add_argument("--interval", type=float, default=300.0, help="seconds between inbox checks")
-    ap.add_argument("--backlog", type=int, default=0)
-    ap.add_argument("--vip", action="append", default=[])
-    ap.add_argument("--ignore", action="append", default=[])
-    ap.add_argument("--quiet", help="e.g. 22:00-07:00")
-    ap.add_argument("--digest-at", default="08:00")
-    ap.add_argument("--context", default="")
-    ap.add_argument("--state", default="alfred_state.json")
-    ap.add_argument("--stt-model", help="faster-whisper model name, e.g. small (enables voice notes)")
-    ap.add_argument("--stt-device", default="auto", choices=["auto", "cpu", "cuda"])
-    ap.add_argument("--stt-language", default=None)
-    ap.add_argument("--tts-model", help="path to a Piper .onnx voice (enables spoken replies)")
-    ap.add_argument("--voice-replies", default="mirror", choices=VOICE_MODES)
+    add_config_arguments(ap)
     args = ap.parse_args()
-
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+
+    loaded = load_settings_or_exit(args)          # also handles --init-config and --check-config
+    cfg = loaded.config
     try:
         email_config = EmailConfig.from_env()
-        tg_config = TelegramConfig.from_env()
+        telegram_config(cfg)
     except ValueError as exc:
         raise SystemExit(f"{exc}\n\nSee check_email.py and telegram_setup.py for how to set these.")
-    preflight(args.base_url, args.model)
+    preflight(cfg.model.base_url, cfg.model.name)
     try:
-        asyncio.run(run(args, email_config, tg_config))
+        asyncio.run(run(cfg, email_config))
     except KeyboardInterrupt:
         print("\nStopped.")
 

@@ -5,3 +5,4 @@ alfred_state.json.*
 .env
 voices/
 alfred_voice.*
+alfred.toml

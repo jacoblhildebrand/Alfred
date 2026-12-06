@@ -22,6 +22,8 @@ from typing import Any
 log = logging.getLogger("alfred.state")
 
 MAX_SEEN_PER_MAILBOX = 2000
+MAX_REPLIED = 2000
+SEND_LOG_KEEP_S = 2 * 24 * 3600
 
 
 class StateStore:
@@ -34,7 +36,8 @@ class StateStore:
 
     @staticmethod
     def _empty() -> dict[str, Any]:
-        return {"mailboxes": {}, "pending": [], "junk_ignored": 0, "last_digest_date": None}
+        return {"mailboxes": {}, "pending": [], "junk_ignored": 0, "last_digest_date": None,
+                "sent_log": [], "replied": {}}
 
     def _load(self) -> None:
         assert self._path
@@ -45,6 +48,8 @@ class StateStore:
                 isinstance(data, dict)
                 and isinstance(data.get("mailboxes", {}), dict)
                 and isinstance(data.get("pending", []), list)
+                and isinstance(data.get("sent_log", []), list)
+                and isinstance(data.get("replied", {}), dict)
             ):
                 raise ValueError("unexpected structure")
         except (OSError, ValueError) as exc:
@@ -111,3 +116,22 @@ class StateStore:
         self._d["pending"] = []
         self._d["junk_ignored"] = 0
         self._d["last_digest_date"] = date_iso
+
+    # -- sending: rate limits and "already replied" ------------------------
+    def record_send(self, ts: float) -> None:
+        log_ = [t for t in self._d["sent_log"] if ts - t < SEND_LOG_KEEP_S]
+        log_.append(ts)
+        self._d["sent_log"] = log_
+
+    def sends_since(self, ts: float) -> int:
+        return sum(1 for t in self._d["sent_log"] if t >= ts)
+
+    def record_reply(self, key: str, ts: float) -> None:
+        replied = self._d["replied"]
+        replied.pop(key, None)
+        replied[key] = ts
+        while len(replied) > MAX_REPLIED:
+            del replied[next(iter(replied))]
+
+    def replied_at(self, key: str) -> float | None:
+        return self._d["replied"].get(key)

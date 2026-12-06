@@ -14,6 +14,10 @@ from alfred.core.state import StateStore
 from alfred.skills.email_imap.monitor import EmailMonitor
 from alfred.skills.email_imap.triage import Triager
 from alfred.testing import FakeProvider, FakeSTT, FakeTool, FakeTTS, say, use
+from alfred.skills import email_imap
+from alfred.skills.email_imap import ImapClient
+from alfred.skills.email_reply.tool import ReplyTool
+from tests.test_reply_tool import IMAP_CFG, SMTP_CFG, FakeSender, inbox
 from tests.test_monitor import FakeMailClient
 from tests.test_telegram import OWNER, TOKEN, FakeTelegram, until
 
@@ -93,6 +97,37 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await until(lambda: any(
             p.get("text") == "Nothing urgent today." and p["disable_notification"]
             for p in self.server.calls_to("sendMessage"))))                   # silent text copy
+
+
+    async def test_replying_to_an_email_over_telegram_needs_your_tap_and_sends_what_you_saw(self):
+        channel = TelegramChannel(TelegramConfig(token=TOKEN, chat_id=OWNER, api_base=self.server.url,
+                                                 poll_timeout_s=0, retry_base_s=0.01, drop_backlog_on_start=False))
+        self.addAsyncCleanup(channel.close)
+        mailbox = inbox()
+        registry = Registry()
+        email_imap.register(registry, IMAP_CFG, connect=lambda _c: mailbox)
+        sender = FakeSender()
+        registry.register(ReplyTool(ImapClient(IMAP_CFG, connect=lambda _c: mailbox), sender, SMTP_CFG, StateStore()))
+        provider = FakeProvider([use("email.read", uid="1"),
+                                 use("email.reply", uid="1", body="Thursday works."),
+                                 say("Sent your reply to Sam.")])
+        orch = Orchestrator(provider, channel, registry, DefaultPolicyEngine(), InMemoryAuditLog(), OrchestratorConfig())
+        chat = asyncio.create_task(serve_chat(channel, orch))
+        self.addAsyncCleanup(lambda: asyncio.gather(chat, return_exceptions=True))
+
+        self.server.push_message("reply to Sam: yes, Thursday works")
+        self.assertTrue(await until(lambda: any("reply_markup" in p for p in self.server.calls_to("sendMessage"))))
+        approval = [p for p in self.server.calls_to("sendMessage") if "reply_markup" in p][0]
+        for expected in ("To: sam@example.com", "Subject: Re: Thursday?", "Thursday works."):
+            self.assertIn(expected, approval["text"])
+        self.assertEqual(sender.sent, [])                                       # nothing goes out before the tap
+
+        self.server.push_callback(approval["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+        self.assertTrue(await until(lambda: any(
+            p.get("text") == "Sent your reply to Sam." for p in self.server.calls_to("sendMessage"))))
+        self.assertEqual([r for _, r in sender.sent], ["sam@example.com"])
+        self.assertTrue(await until(lambda: any(
+            "Decision: Approve" in p["text"] for p in self.server.calls_to("editMessageText"))))
 
 
 if __name__ == "__main__":

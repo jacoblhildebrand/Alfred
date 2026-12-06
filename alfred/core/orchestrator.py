@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -30,14 +31,18 @@ from alfred.core.interfaces import (
     LLMProvider,
     Message,
     PolicyContext,
+    Prepared,
     RiskTier,
     ToolCall,
+    ToolRejected,
     ToolResult,
     Untrusted,
     Urgency,
 )
 from alfred.core.policy import DefaultPolicyEngine
 from alfred.core.registry import Registry
+
+log = logging.getLogger("alfred.orchestrator")
 
 SYSTEM_PROMPT = """You are Alfred, a personal assistant that works for one user.
 Use the provided tools to complete the user's request. If you are unsure what
@@ -141,12 +146,24 @@ class Orchestrator:
         self.policy = policy
         self.audit = audit
         self.config = config or OrchestratorConfig()
+        # After each run_task: the messages that task added (no system prompt, no history) and
+        # whether outside content touched it. The chat layer keeps these for follow-up messages.
+        self.last_turn: list[Message] = []
+        self.last_tainted = False
 
     async def run_task(
-        self, goal: str, untrusted_context: list[Untrusted] | None = None
+        self,
+        goal: str,
+        untrusted_context: list[Untrusted] | None = None,
+        history: list[Message] | None = None,
+        tainted: bool = False,
     ) -> str:
-        messages = [Message("system", SYSTEM_PROMPT), Message("user", goal)]
-        tainted = False
+        """history: earlier messages of the same conversation (never untrusted content).
+        tainted: True if outside content already influenced this conversation."""
+        prior = list(history or [])
+        messages = [Message("system", SYSTEM_PROMPT), *prior, Message("user", goal)]
+        start = 1 + len(prior)
+        tainted = bool(tainted)
         for item in untrusted_context or []:
             messages.append(Message("user", wrap_untrusted(item.source, item.text)))
             tainted = True
@@ -161,6 +178,7 @@ class Orchestrator:
 
             if not reply.tool_calls:
                 await self._tell_after(auto_actions)
+                self.last_turn, self.last_tainted = messages[start:], tainted
                 return reply.content
 
             for call in reply.tool_calls:
@@ -171,6 +189,7 @@ class Orchestrator:
                 messages.append(Message("tool", text, tool_call_id=call.id or None))
 
         await self._tell_after(auto_actions)
+        self.last_turn, self.last_tainted = messages[start:], tainted
         return STEP_LIMIT_MESSAGE
 
     # ------------------------------------------------------------------
@@ -217,25 +236,44 @@ class Orchestrator:
             self._log(call, Decision.DENY, None)
             return f"error: invalid arguments for {spec.name}: {problem}", False, None
 
-        decision, reason = self.policy.evaluate(call, spec, self._ctx(tainted))
+        # Some tools work out things the model never supplied (a reply's recipient, say).
+        # They describe the exact action first, and the policy engine checks those facts too.
+        prepared: Prepared | None = None
+        prepare = getattr(tool, "prepare", None)
+        if prepare is not None:
+            try:
+                prepared = await prepare(call.arguments)
+            except ToolRejected as exc:
+                self._log(call, Decision.DENY, None)
+                return f"error: {exc}", False, None
+            except Exception:
+                log.exception("preparing %s failed", spec.name)
+                self._log(call, Decision.DENY, None)
+                return f"error: {spec.name} could not be prepared", False, None
+        view = call
+        if prepared is not None and prepared.policy_args:
+            view = ToolCall(call.tool, {**call.arguments, **prepared.policy_args}, call.reason, call.id)
+
+        decision, reason = self.policy.evaluate(view, spec, self._ctx(tainted))
 
         if decision is Decision.DENY:
-            self._log(call, decision, None)
+            self._log(view, decision, None)
             return f"denied by policy: {reason}. Do not retry this action.", False, None
 
         if decision is Decision.ASK:
-            request = ApprovalRequest(
-                id=uuid.uuid4().hex[:8],
-                summary=self._describe(call, reason),
-                call=call,
+            summary = (
+                self._describe(call, reason)
+                if prepared is None
+                else f"{prepared.summary}\n\n({reason})"
             )
+            request = ApprovalRequest(id=uuid.uuid4().hex[:8], summary=summary, call=view)
             try:
                 answer = await asyncio.wait_for(
                     self.channel.request_approval(request),
                     timeout=self.config.approval_timeout_s,
                 )
             except asyncio.TimeoutError:
-                self._log(call, decision, None)
+                self._log(view, decision, None)
                 return (
                     "the user did not answer in time, so the action was NOT taken. "
                     "Do not retry; report that it is waiting on the user.",
@@ -243,7 +281,7 @@ class Orchestrator:
                     None,
                 )
             if answer != "Approve":
-                self._log(call, decision, None)
+                self._log(view, decision, None)
                 if answer == "Edit":
                     return (
                         "the user did not approve this as written and wants changes. "
@@ -252,24 +290,25 @@ class Orchestrator:
                         None,
                     )
                 return "the user denied this action. Do not retry it.", False, None
-            text, saw_untrusted = await self._execute(call, tool, decision, self.channel.name)
+            text, saw_untrusted = await self._execute(call, tool, decision, self.channel.name, view)
             return text, saw_untrusted, None
 
         # ALLOW
-        text, saw_untrusted = await self._execute(call, tool, decision, "policy")
-        summary = None
+        text, saw_untrusted = await self._execute(call, tool, decision, "policy", view)
+        auto_summary = None
         if spec.risk >= RiskTier.REVERSIBLE:
-            summary = self._describe(call)
-        return text, saw_untrusted, summary
+            auto_summary = prepared.summary.splitlines()[0] if prepared else self._describe(call)
+        return text, saw_untrusted, auto_summary
 
     async def _execute(
-        self, call: ToolCall, tool: Any, decision: Decision, approved_by: str
+        self, call: ToolCall, tool: Any, decision: Decision, approved_by: str,
+        logged: ToolCall | None = None,
     ) -> tuple[str, bool]:
         try:
             result = await tool.run(call.arguments)
         except Exception as exc:  # a broken tool must not crash the assistant
             result = ToolResult(ok=False, error=f"{type(exc).__name__}: {exc}")
-        self._log(call, decision, approved_by, result)
+        self._log(logged or call, decision, approved_by, result)
 
         if not result.ok:
             return f"error: {result.error}", False
