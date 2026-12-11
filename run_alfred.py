@@ -12,6 +12,7 @@ Flags like --model or --autonomy override the file for one run; see --help.
 Credentials are never kept in the settings file. Set them as environment variables:
     ALFRED_IMAP_HOST / ALFRED_IMAP_USER / ALFRED_IMAP_PASSWORD   (see check_email.py)
     ALFRED_TELEGRAM_TOKEN / ALFRED_TELEGRAM_CHAT_ID              (see telegram_setup.py)
+    for phone alarms (optional):   ALFRED_NTFY_TOPIC [/ ALFRED_NTFY_SERVER / ALFRED_NTFY_TOKEN]   (see alert_setup.py)
 and have Ollama running with your model pulled.
 
 Privacy: Telegram bot chats are not end-to-end encrypted. Notifications contain the sender,
@@ -38,6 +39,7 @@ from alfred.skills.email_reply import register as register_reply
 from alfred.speech import SpeechError
 from alfred.wiring import (
     load_settings_or_exit,
+    make_escalation,
     make_voice,
     monitor_config,
     orchestrator_config,
@@ -68,6 +70,15 @@ async def run(cfg: AlfredConfig, email_config: EmailConfig) -> None:
 
     provider = OpenAICompatProvider(cfg.model.name, base_url=cfg.model.base_url)
     store = StateStore(cfg.paths.state_file)
+    service_channel, escalator = channel, None        # what the rest of Alfred talks through
+    if cfg.escalation.enabled:
+        try:
+            service_channel, escalator = make_escalation(cfg, channel, store)
+        except ValueError as exc:
+            raise SystemExit(f"Can't enable escalation: {exc} (see alert_setup.py)")
+        c = cfg.escalation
+        print(f"Escalation enabled: an unseen urgent alert sets off a phone alarm after {c.page_after_minutes} min "
+              f"(repeating every {c.repeat_every_minutes} min, at most {c.max_pages} times).")
     registry = Registry()
     register(registry, email_config)
     if cfg.email.enable_replies:
@@ -83,19 +94,22 @@ async def run(cfg: AlfredConfig, email_config: EmailConfig) -> None:
         print(f"Note: [autonomy.domains] {domain} doesn't match any tool "
               f"(known: {', '.join(sorted({s.domain for s in registry.specs()}))}).")
 
-    orchestrator = Orchestrator(provider, channel, registry, DefaultPolicyEngine(), InMemoryAuditLog(),
+    orchestrator = Orchestrator(provider, service_channel, registry, DefaultPolicyEngine(), InMemoryAuditLog(),
                                 orchestrator_config(cfg))
     client = ImapClient(email_config)
-    monitor = EmailMonitor(client, Triager(provider, triage_rules(cfg)), channel, store, monitor_config(cfg))
+    monitor = EmailMonitor(client, Triager(provider, triage_rules(cfg)), service_channel, store,
+                           monitor_config(cfg))
 
     stop = asyncio.Event()
     print(f"Watching {client.mailbox_id}. Message your bot on Telegram any time. Ctrl+C to stop.")
     await channel.send_text(f"Alfred is online and watching {client.mailbox_id}.", Urgency.LOW)
     try:
         await asyncio.gather(monitor.run_forever(stop),
-                             serve_chat(channel, orchestrator, stt, tts, cfg.voice.replies))
+                             serve_chat(service_channel, orchestrator, stt, tts, cfg.voice.replies))
     finally:
         stop.set()
+        if escalator is not None:
+            await escalator.close()
         await channel.close()
 
 

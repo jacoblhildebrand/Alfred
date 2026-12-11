@@ -27,6 +27,7 @@ from alfred.core.interfaces import Autonomy
 DEFAULT_CONFIG_NAME = "alfred.toml"
 VOICE_MODES = ("mirror", "always", "never")
 STT_DEVICES = ("auto", "cpu", "cuda")
+ESCALATION_METHODS = ("ntfy",)
 AUTONOMY_NAMES = tuple(a.value for a in Autonomy)
 
 _SECRET_KEY = re.compile(r"(password|passwd|token|secret|api[_-]?key)", re.IGNORECASE)
@@ -81,6 +82,22 @@ class TelegramSettings:
 
 
 @dataclass
+class EscalationSettings:
+    enabled: bool = False
+    method: str = "ntfy"
+    page_after_minutes: int = 5
+    repeat_every_minutes: int = 2
+    max_pages: int = 5
+    max_pages_per_hour: int = 15
+    max_pages_per_day: int = 40
+    quiet_hours: tuple[time, time] | None = None
+    message: str = "Alfred: you have an urgent message. Open Telegram."
+    for_approvals: bool = False
+    approval_page_after_minutes: int = 2
+    approval_message: str = "Alfred needs your approval. Open Telegram."
+
+
+@dataclass
 class VoiceSettings:
     stt_model: str | None = None
     stt_device: str = "auto"
@@ -101,6 +118,7 @@ class AlfredConfig:
     limits: LimitSettings = field(default_factory=LimitSettings)
     email: EmailSettings = field(default_factory=EmailSettings)
     telegram: TelegramSettings = field(default_factory=TelegramSettings)
+    escalation: EscalationSettings = field(default_factory=EscalationSettings)
     voice: VoiceSettings = field(default_factory=VoiceSettings)
     paths: PathSettings = field(default_factory=PathSettings)
 
@@ -401,6 +419,33 @@ def parse_config(
     telegram = TelegramSettings(drop_backlog_on_start=t.boolean("drop_backlog_on_start", True))
     t.finish()
 
+    t = root.table("escalation")
+    d = defaults.escalation
+    escalation = EscalationSettings(
+        enabled=t.boolean("enabled", d.enabled),
+        method=t.string("method", d.method, choices=ESCALATION_METHODS),
+        page_after_minutes=t.integer("page_after_minutes", d.page_after_minutes, 1, 240),
+        repeat_every_minutes=t.integer("repeat_every_minutes", d.repeat_every_minutes, 1, 60),
+        max_pages=t.integer("max_pages", d.max_pages, 1, 20),
+        max_pages_per_hour=t.integer("max_pages_per_hour", d.max_pages_per_hour, 1, 60),
+        max_pages_per_day=t.integer("max_pages_per_day", d.max_pages_per_day, 1, 500),
+        quiet_hours=t.quiet_hours("quiet_hours"),
+        message=t.string("message", d.message, non_empty=True, single_line=True, max_len=200),
+        for_approvals=t.boolean("for_approvals", d.for_approvals),
+        approval_page_after_minutes=t.integer("approval_page_after_minutes", d.approval_page_after_minutes, 1, 60),
+        approval_message=t.string("approval_message", d.approval_message, non_empty=True, single_line=True, max_len=200),
+    )
+    if escalation.max_pages_per_hour > escalation.max_pages_per_day:
+        t.fail("max_pages_per_hour", f"({escalation.max_pages_per_hour}) is higher than max_pages_per_day "
+                                     f"({escalation.max_pages_per_day}), so the daily limit would always win")
+    if escalation.for_approvals and escalation.approval_page_after_minutes * 60 >= limits.approval_timeout_seconds:
+        t.fail("approval_page_after_minutes",
+               f"({escalation.approval_page_after_minutes} min) must be shorter than limits.approval_timeout_seconds "
+               f"({limits.approval_timeout_seconds}s), or the approval expires before Alfred would ever alarm")
+    t.finish()
+    if escalation.enabled and escalation.quiet_hours is None:
+        warnings.append("escalation: no quiet_hours are set, so Alfred may set off an alarm at any hour.")
+
     t = root.table("voice")
     tts = t.optional_string("tts_model")
     if tts and _has_control_characters(tts):
@@ -432,7 +477,7 @@ def parse_config(
             f"autonomy: with '{autonomy.default.value}', Alfred acts without asking only on tasks that never "
             "touched an email or web page. Anything involving email content (every reply) still asks."
         )
-    return AlfredConfig(model, autonomy, limits, email, telegram, voice, paths), warnings
+    return AlfredConfig(model, autonomy, limits, email, telegram, escalation, voice, paths), warnings
 
 
 def _inside(moment: time, window: tuple[time, time]) -> bool:
@@ -508,7 +553,7 @@ _OVERRIDES = (
     ("interval", "email", "poll_interval_seconds"), ("backlog", "email", "backlog"),
     ("vip", "email", "vip"), ("ignore", "email", "ignore"), ("quiet", "email", "quiet_hours"),
     ("digest_at", "email", "digest_at"), ("context", "email", "context"),
-    ("enable_replies", "email", "enable_replies"),
+    ("enable_replies", "email", "enable_replies"), ("enable_escalation", "escalation", "enabled"),
     ("max_sends_per_hour", "limits", "max_sends_per_hour"), ("max_sends_per_day", "limits", "max_sends_per_day"),
     ("never_email", "limits", "never_email"),
     ("state", "paths", "state_file"),
@@ -538,6 +583,8 @@ def add_config_arguments(parser: argparse.ArgumentParser) -> None:
     o.add_argument("--digest-at", help="e.g. 08:00")
     o.add_argument("--context")
     o.add_argument("--enable-replies", action="store_true", default=None)
+    o.add_argument("--enable-escalation", action="store_true", default=None,
+                   help="set off a phone alarm when an urgent alert goes unseen")
     o.add_argument("--max-sends-per-hour", type=int)
     o.add_argument("--max-sends-per-day", type=int)
     o.add_argument("--never-email", action="append", help="repeatable; an address or @domain")
@@ -617,6 +664,25 @@ signature = ""                           # text under replies; use triple quotes
 
 [telegram]
 drop_backlog_on_start = true             # ignore messages sent while Alfred was switched off
+
+[escalation]
+# When an urgent alert goes unseen, set off a loud alarm on your phone through ntfy (free and
+# open source; see the README). The alarm repeats until you tap "Got it" (or reply) in Telegram.
+# Which topic/server to use goes in environment variables, not here:
+#   ALFRED_NTFY_TOPIC (required) / ALFRED_NTFY_SERVER (default https://ntfy.sh) / ALFRED_NTFY_TOKEN (optional)
+# Set it up and test it with: py alert_setup.py
+enabled = false
+method = "ntfy"
+page_after_minutes = 5                   # alarm if the urgent alert hasn't been acknowledged by then
+repeat_every_minutes = 2                 # then repeat this often...
+max_pages = 5                            # ...up to this many alarms in total
+max_pages_per_hour = 15                  # hard limits
+max_pages_per_day = 40
+# quiet_hours = "22:00-07:00"            # never set off alarms during these hours
+message = "Alfred: you have an urgent message. Open Telegram."    # what the alarm says; keep it free of private details
+for_approvals = false                    # also alarm when an approval request goes unanswered
+approval_page_after_minutes = 2          # must be shorter than limits.approval_timeout_seconds
+approval_message = "Alfred needs your approval. Open Telegram."
 
 [voice]
 # stt_model = "small"                    # understand voice notes (a faster-whisper model name)

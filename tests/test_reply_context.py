@@ -94,5 +94,31 @@ class SendTracking(unittest.TestCase):
             s.record_send(1.0)
 
 
+class PageTracking(unittest.TestCase):
+    def test_alarms_are_counted_by_window_and_the_latest_is_known(self):
+        s = StateStore()
+        self.assertIsNone(s.last_page())
+        for t in (100, 200, 3000):
+            s.record_page(t)
+        self.assertEqual((s.pages_since(150), s.pages_since(2500), s.pages_since(0), s.last_page()), (2, 1, 3, 3000))
+
+    def test_old_alarm_records_are_pruned(self):
+        s = StateStore()
+        s.record_page(0)
+        s.record_page(10 * 24 * 3600)
+        self.assertEqual(s.pages_since(0), 1)
+
+    def test_alarm_records_survive_a_restart_and_old_files_still_load(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "state.json")
+            s = StateStore(path)
+            s.record_page(42.0)
+            s.save()
+            self.assertEqual(StateStore(path).last_page(), 42.0)
+            with open(path, "w") as f:
+                f.write('{"mailboxes": {}, "pending": [], "junk_ignored": 0, "last_digest_date": null}')
+            self.assertEqual(StateStore(path).pages_since(0), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

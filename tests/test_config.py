@@ -244,6 +244,80 @@ class WindowsPaths(unittest.TestCase):
                 self.assertIn("voices", cfg_.voice.tts_model)
 
 
+class EscalationSettingsTests(unittest.TestCase):
+    def test_defaults_are_off_and_conservative(self):
+        e = parse({})[0].escalation
+        self.assertEqual((e.enabled, e.method, e.page_after_minutes, e.repeat_every_minutes, e.max_pages,
+                          e.max_pages_per_hour, e.max_pages_per_day, e.for_approvals),
+                         (False, "ntfy", 5, 2, 5, 15, 40, False))
+        self.assertNotIn("private", e.message.lower())
+
+    def test_every_setting_is_read(self):
+        e = parse(toml("""
+            [escalation]
+            enabled = true
+            method = "ntfy"
+            page_after_minutes = 3
+            repeat_every_minutes = 1
+            max_pages = 8
+            max_pages_per_hour = 20
+            max_pages_per_day = 50
+            quiet_hours = "23:00-06:30"
+            message = "Jacob, this is Alfred. Open Telegram."
+            for_approvals = true
+            approval_page_after_minutes = 1
+            approval_message = "Alfred needs you."
+        """))[0].escalation
+        self.assertEqual((e.enabled, e.method, e.page_after_minutes, e.repeat_every_minutes, e.max_pages),
+                         (True, "ntfy", 3, 1, 8))
+        self.assertEqual((e.max_pages_per_hour, e.max_pages_per_day, e.quiet_hours, e.for_approvals),
+                         (20, 50, (time(23, 0), time(6, 30)), True))
+        self.assertEqual((e.message, e.approval_message), ("Jacob, this is Alfred. Open Telegram.", "Alfred needs you."))
+
+    def test_mistakes_are_rejected(self):
+        cases = [
+            ({"escalation": {"enabled": "yes"}}, "true or false"),
+            ({"escalation": {"method": "carrier-pigeon"}}, "must be one of: ntfy"),
+            ({"escalation": {"page_after_minutes": 0}}, "between 1 and"),
+            ({"escalation": {"repeat_every_minutes": 0}}, "between 1 and"),
+            ({"escalation": {"repeat_every_minutes": 61}}, "between 1 and"),
+            ({"escalation": {"max_pages": 0}}, "between 1 and"),
+            ({"escalation": {"max_pages": 21}}, "between 1 and"),
+            ({"escalation": {"max_pages_per_hour": 0}}, "between 1 and"),
+            ({"escalation": {"max_pages_per_hour": 50, "max_pages_per_day": 40}}, "daily limit"),
+            ({"escalation": {"max_pages_per_hour": 99}}, "between 1 and 60"),
+            ({"escalation": {"message": ""}}, "must not be empty"),
+            ({"escalation": {"message": "line one\nline two"}}, "single line"),
+            ({"escalation": {"message": "x" * 201}}, "too long"),
+            ({"escalation": {"quiet_hours": "late"}}, 'like "22:00-07:00"'),
+            ({"escalation": {"enabeld": True}}, "did you mean 'enabled'"),
+            ({"calls": {"enabled": True}}, "not a known setting"),            # the old section name
+        ]
+        for raw, fragment in cases:
+            with self.subTest(raw=raw):
+                self.assertTrue(any(fragment in p for p in problems(raw)), problems(raw))
+
+    def test_an_approval_alarm_must_come_before_the_approval_expires(self):
+        found = problems({"escalation": {"for_approvals": True, "approval_page_after_minutes": 5}})
+        self.assertTrue(any("shorter than limits.approval_timeout_seconds" in p for p in found))
+        parse({"escalation": {"for_approvals": True, "approval_page_after_minutes": 5},
+               "limits": {"approval_timeout_seconds": 600}})
+        parse({"escalation": {"for_approvals": False, "approval_page_after_minutes": 5}})     # irrelevant when off
+
+    def test_escalation_without_quiet_hours_gets_a_note(self):
+        self.assertTrue(any("quiet_hours" in w for w in parse({"escalation": {"enabled": True}})[1]))
+        self.assertFalse(any("quiet_hours" in w for w in
+                             parse({"escalation": {"enabled": True, "quiet_hours": "22:00-07:00"}})[1]))
+        self.assertEqual(parse({})[1], [])
+
+    def test_the_enable_flag_is_a_command_line_override(self):
+        parser = argparse.ArgumentParser()
+        add_config_arguments(parser)
+        self.assertEqual(overrides_from_args(parser.parse_args(["--enable-escalation"])),
+                         {"escalation": {"enabled": True}})
+        self.assertEqual(overrides_from_args(parser.parse_args([])), {})
+
+
 class Secrets(unittest.TestCase):
     def test_secret_looking_keys_are_rejected_anywhere(self):
         for raw in [{"password": "x"}, {"email": {"imap_password": "x"}}, {"telegram": {"Bot_Token": "x"}},

@@ -37,7 +37,7 @@ class StateStore:
     @staticmethod
     def _empty() -> dict[str, Any]:
         return {"mailboxes": {}, "pending": [], "junk_ignored": 0, "last_digest_date": None,
-                "sent_log": [], "replied": {}}
+                "sent_log": [], "replied": {}, "page_log": []}
 
     def _load(self) -> None:
         assert self._path
@@ -50,6 +50,7 @@ class StateStore:
                 and isinstance(data.get("pending", []), list)
                 and isinstance(data.get("sent_log", []), list)
                 and isinstance(data.get("replied", {}), dict)
+                and isinstance(data.get("page_log", []), list)
             ):
                 raise ValueError("unexpected structure")
         except (OSError, ValueError) as exc:
@@ -135,3 +136,15 @@ class StateStore:
 
     def replied_at(self, key: str) -> float | None:
         return self._d["replied"].get(key)
+
+    # -- phone alarms ("pages"): rate limits ----------------------------------
+    def record_page(self, ts: float) -> None:
+        kept = [t for t in self._d["page_log"] if ts - t < SEND_LOG_KEEP_S]
+        kept.append(ts)
+        self._d["page_log"] = kept
+
+    def pages_since(self, ts: float) -> int:
+        return sum(1 for t in self._d["page_log"] if t >= ts)
+
+    def last_page(self) -> float | None:
+        return max(self._d["page_log"], default=None)

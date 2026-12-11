@@ -174,6 +174,7 @@ class OpenAICompatProvider:
                 return json.loads(resp.read())
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")[:300]
+            exc.close()
             raise ProviderError(f"{self.name}: HTTP {exc.code}: {detail}") from exc
         except (urllib.error.URLError, TimeoutError, ValueError) as exc:
             raise ProviderError(f"{self.name}: request failed: {exc}") from exc

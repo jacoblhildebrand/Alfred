@@ -6,6 +6,8 @@ import os
 import sys
 from typing import Any, Mapping
 
+from alfred.alerts.escalator import EscalatingChannel, EscalationPolicy, Escalator
+from alfred.alerts.ntfy import NtfyConfig, NtfyPager
 from alfred.channels.telegram import TelegramConfig
 from alfred.core.config import (
     DEFAULT_CONFIG_NAME,
@@ -68,6 +70,38 @@ def smtp_config(cfg: AlfredConfig, email_config: EmailConfig, env: Mapping[str, 
     return smtp
 
 
+def escalation_policy(cfg: AlfredConfig) -> EscalationPolicy:
+    e = cfg.escalation
+    return EscalationPolicy(
+        page_after_s=e.page_after_minutes * 60.0,
+        repeat_every_s=e.repeat_every_minutes * 60.0,
+        max_pages=e.max_pages,
+        max_per_hour=e.max_pages_per_hour,
+        max_per_day=e.max_pages_per_day,
+        quiet_hours=e.quiet_hours,
+        message=e.message,
+        for_approvals=e.for_approvals,
+        approval_page_after_s=e.approval_page_after_minutes * 60.0,
+        approval_message=e.approval_message,
+    )
+
+
+def ntfy_config(env: Mapping[str, str] | None = None) -> NtfyConfig:
+    return NtfyConfig.from_env(env)
+
+
+def make_escalation(
+    cfg: AlfredConfig, channel: Any, store: Any, env: Mapping[str, str] | None = None, pager: Any = None
+) -> tuple[Any, Escalator | None]:
+    """(the channel the rest of Alfred should use, the escalator or None). With escalation off,
+    the channel comes back untouched. Raises ValueError if the ntfy settings are incomplete."""
+    if not cfg.escalation.enabled:
+        return channel, None
+    pager = pager or NtfyPager(ntfy_config(env))
+    escalator = Escalator(channel, pager, escalation_policy(cfg), store)
+    return EscalatingChannel(channel, escalator), escalator
+
+
 def make_voice(cfg: AlfredConfig) -> tuple[Any, Any]:
     """(speech-to-text, text-to-speech); either may be None. Models load later, on warmup()."""
     stt = tts = None
@@ -106,6 +140,17 @@ def describe(cfg: AlfredConfig, path: str | None) -> str:
                      f"never email: {never}. You approve every reply.")
     else:
         lines.append("Replies: disabled (Alfred only reads mail)")
+    c = cfg.escalation
+    if c.enabled:
+        quiet_pages = f"{c.quiet_hours[0]:%H:%M}-{c.quiet_hours[1]:%H:%M}" if c.quiet_hours else "none"
+        lines.append(
+            f"Escalation: ENABLED ({c.method}). If an urgent alert isn't acknowledged within {c.page_after_minutes} min, "
+            f"an alarm goes to your phone, repeating every {c.repeat_every_minutes} min up to {c.max_pages} times; "
+            f"at most {c.max_pages_per_hour}/hour and {c.max_pages_per_day}/day; quiet hours: {quiet_pages}; "
+            f"approvals: {'also' if c.for_approvals else 'no'}"
+        )
+    else:
+        lines.append("Escalation: off (urgent alerts only reach you in Telegram)")
     lines.append(
         "Voice: "
         + (f"voice notes understood with '{v.stt_model}' ({v.stt_device})" if v.stt_model else "voice notes off")
@@ -134,6 +179,12 @@ def check_setup(cfg: AlfredConfig, env: Mapping[str, str] | None = None) -> list
             smtp_config(cfg, email_config, env)
         except ValueError as exc:
             problems.append(f"Replies: {exc}")
+
+    if cfg.escalation.enabled:
+        try:
+            ntfy_config(env)
+        except ValueError as exc:
+            problems.append(f"Escalation: {exc}")
 
     v = cfg.voice
     if v.stt_model and importlib.util.find_spec("faster_whisper") is None:

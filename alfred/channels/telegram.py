@@ -93,6 +93,38 @@ class _Pending:
     options: tuple[str, ...]
 
 
+class _Ack:
+    """Returned to callers of send_acknowledgeable: becomes set when the user acknowledges."""
+
+    def __init__(self) -> None:
+        self._event = asyncio.Event()
+
+    def set(self) -> None:
+        self._event.set()
+
+    @property
+    def acknowledged(self) -> bool:
+        return self._event.is_set()
+
+    async def wait(self, timeout: float) -> bool:
+        try:
+            await asyncio.wait_for(self._event.wait(), max(timeout, 0.0))
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+
+@dataclass
+class _PendingAck:
+    ack: _Ack
+    message_id: int | None
+    text: str
+    created: float
+
+
+ACK_FORGET_AFTER_S = 24 * 3600
+
+
 def _chunks(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
     """Split on line boundaries where possible; ''.join(chunks) == text."""
     if not text.strip():
@@ -125,6 +157,7 @@ class TelegramChannel:
         self._task: asyncio.Task | None = None
         self._inbox: asyncio.Queue = asyncio.Queue(maxsize=100)
         self._pending: dict[str, _Pending] = {}
+        self._acks: dict[str, _PendingAck] = {}
         self._closing = False
 
     async def __aenter__(self) -> "TelegramChannel":
@@ -151,6 +184,8 @@ class TelegramChannel:
                     payload = json.loads(exc.read())
                 except ValueError:
                     payload = {}
+                finally:
+                    exc.close()
                 retry = (payload.get("parameters") or {}).get("retry_after")
                 if exc.code == 429 and attempt == 1:
                     time.sleep(min(float(retry or 1), 30.0))
@@ -223,6 +258,57 @@ class TelegramChannel:
         method, field_name, filename = _VOICE_ROUTES.get(base, ("sendDocument", "document", "audio.bin"))
         await _blocking(self._upload, method, {"chat_id": str(self._cfg.chat_id)}, field_name,
                         filename, audio, base or "application/octet-stream")
+
+    async def send_acknowledgeable(self, text: str, urgency: Urgency = Urgency.URGENT) -> _Ack:
+        """Send a message with a "Got it" button. The returned object's wait() is True once you
+        press the button OR send anything to the bot (replying proves you've seen it)."""
+        await self._ensure_started()
+        chunks = _chunks(text) or ["(empty message)"]
+        for chunk in chunks[:-1]:
+            await self._call("sendMessage", {
+                "chat_id": self._cfg.chat_id, "text": chunk, "link_preview_options": {"is_disabled": True},
+            })
+        ack_id = uuid.uuid4().hex[:8]
+        pending = _PendingAck(_Ack(), None, chunks[-1], time.monotonic())
+        self._acks[ack_id] = pending                    # registered first, so no tap can be missed
+        self._forget_old_acks()
+        try:
+            sent = await self._call("sendMessage", {
+                "chat_id": self._cfg.chat_id, "text": chunks[-1],
+                "disable_notification": urgency is Urgency.LOW,
+                "link_preview_options": {"is_disabled": True},
+                "reply_markup": {"inline_keyboard": [[{"text": "Got it", "callback_data": f"ack:{ack_id}"}]]},
+            })
+        except Exception:
+            self._acks.pop(ack_id, None)
+            raise
+        pending.message_id = sent["message_id"]
+        return pending.ack
+
+    def _forget_old_acks(self) -> None:
+        now = time.monotonic()
+        for key in [k for k, p in self._acks.items() if now - p.created > ACK_FORGET_AFTER_S]:
+            del self._acks[key]
+
+    async def _ack_all(self, why: str) -> None:
+        """Anything from the owner proves they are present: acknowledge every open alert."""
+        pending, self._acks = list(self._acks.values()), {}
+        for item in pending:
+            item.ack.set()
+            await self._finish(item.message_id, item.text, f"Acknowledged ({why}).")
+
+    async def _on_ack_button(self, query: dict[str, Any], message: dict[str, Any], ack_id: str) -> None:
+        pending = self._acks.pop(ack_id, None)
+        if pending is None:
+            await self._safe_call("answerCallbackQuery",
+                                  {"callback_query_id": query.get("id"), "text": "Already handled."})
+            if message.get("message_id"):
+                await self._finish(message["message_id"], str(message.get("text", "")), "Acknowledged.")
+            return
+        pending.ack.set()
+        await self._safe_call("answerCallbackQuery", {"callback_query_id": query.get("id"), "text": "Noted."})
+        await self._finish(pending.message_id or message.get("message_id"), pending.text, "Acknowledged.")
+        await self._ack_all("you tapped Got it")        # one tap also covers any other open alerts
 
     async def request_approval(self, req: ApprovalRequest) -> str:
         await self._ensure_started()
@@ -354,6 +440,7 @@ class TelegramChannel:
         if chat.get("type") != "private" or chat.get("id") != owner or sender.get("id") != owner:
             log.warning("ignored a message from unauthorized user id %s", sender.get("id"))
             return
+        await self._ack_all("you replied")
         if isinstance(message.get("text"), str):
             self._enqueue(Inbound(text=message["text"]))
         elif isinstance(message.get("voice"), dict):
@@ -376,7 +463,12 @@ class TelegramChannel:
         if (query.get("from") or {}).get("id") != owner or (message.get("chat") or {}).get("id") != owner:
             log.warning("ignored a button press from unauthorized user id %s", (query.get("from") or {}).get("id"))
             return
-        req_id, _, index = str(query.get("data", "")).partition(":")
+        data = str(query.get("data", ""))
+        if data.startswith("ack:"):
+            await self._on_ack_button(query, message, data[4:])
+            return
+        await self._ack_all("you answered a request")
+        req_id, _, index = data.partition(":")
         pending = self._pending.get(req_id)
         option = None
         if pending and not pending.future.done() and index.isdigit() and int(index) < len(pending.options):

@@ -14,6 +14,8 @@ from alfred.core.state import StateStore
 from alfred.skills.email_imap.monitor import EmailMonitor
 from alfred.skills.email_imap.triage import Triager
 from alfred.testing import FakeProvider, FakeSTT, FakeTool, FakeTTS, say, use
+from alfred.alerts.escalator import EscalatingChannel, EscalationPolicy, Escalator
+from tests.test_escalation import FakePager
 from alfred.skills import email_imap
 from alfred.skills.email_imap import ImapClient
 from alfred.skills.email_reply.tool import ReplyTool
@@ -128,6 +130,57 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r for _, r in sender.sent], ["sam@example.com"])
         self.assertTrue(await until(lambda: any(
             "Decision: Approve" in p["text"] for p in self.server.calls_to("editMessageText"))))
+
+
+    async def _urgent_email_chain(self):
+        channel = TelegramChannel(TelegramConfig(token=TOKEN, chat_id=OWNER, api_base=self.server.url,
+                                                 poll_timeout_s=0, retry_base_s=0.01, drop_backlog_on_start=False))
+        self.addAsyncCleanup(channel.close)
+        pager = FakePager()
+        policy = EscalationPolicy(page_after_s=0.3, repeat_every_s=0.1, max_pages=2, min_gap_s=0.0)
+        escalator = Escalator(channel, pager, policy, StateStore())
+        self.addAsyncCleanup(escalator.close)
+        mail = FakeMailClient()
+        mail.add(1)
+        verdict = json.dumps({"category": "urgent", "summary": "Sam needs the report today.",
+                              "reason": "deadline", "suspicious": False})
+        monitor = EmailMonitor(mail, Triager(FakeProvider([say(verdict)])), EscalatingChannel(channel, escalator),
+                               StateStore())
+        await monitor.poll_once()                                  # baseline
+        mail.add(2, subject="Report due")
+        await monitor.poll_once()                                  # the urgent email arrives
+        return pager
+
+    async def test_an_urgent_email_you_ignore_sets_off_a_phone_alarm_after_alerting_you_on_telegram(self):
+        pager = await self._urgent_email_chain()
+        alerts = [p for p in self.server.calls_to("sendMessage") if "[URGENT]" in p.get("text", "")]
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["reply_markup"]["inline_keyboard"][0][0]["text"], "Got it")
+        self.assertFalse(alerts[0]["disable_notification"])
+        self.assertEqual(pager.sent, [])                            # not yet: you still have time to see it
+        self.assertTrue(await until(lambda: pager.sent, timeout=3))
+        self.assertNotIn("Report due", pager.sent[0])               # the alarm never carries email content
+        self.assertTrue(await until(lambda: any(
+            "I set off an alarm" in p.get("text", "") for p in self.server.calls_to("sendMessage"))))
+
+    async def test_tapping_got_it_on_telegram_stops_the_alarms_and_clears_them(self):
+        pager = await self._urgent_email_chain()
+        self.assertTrue(await until(lambda: pager.sent, timeout=3))
+        alert = [p for p in self.server.calls_to("sendMessage") if "[URGENT]" in p.get("text", "")][0]
+        self.server.push_callback(alert["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+        self.assertTrue(await until(lambda: self.server.calls_to("editMessageText")))
+        self.assertIn("Acknowledged.", self.server.calls_to("editMessageText")[0]["text"])
+        self.assertTrue(await until(lambda: pager.withdrawn))       # the alarm is cleared from the phone
+        sent = len(pager.sent)
+        await asyncio.sleep(0.4)
+        self.assertEqual(len(pager.sent), sent)
+
+    async def test_acknowledging_before_the_delay_means_no_alarm_at_all(self):
+        pager = await self._urgent_email_chain()
+        alert = [p for p in self.server.calls_to("sendMessage") if "[URGENT]" in p.get("text", "")][0]
+        self.server.push_callback(alert["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+        await asyncio.sleep(0.8)
+        self.assertEqual(pager.sent, [])
 
 
 if __name__ == "__main__":

@@ -10,7 +10,9 @@ from unittest import mock
 
 from alfred.core.config import EXAMPLE_CONFIG, add_config_arguments, load_config, parse_config
 from alfred.core.interfaces import Autonomy
+from alfred.alerts.escalator import EscalatingChannel, Escalator
 from alfred.core.registry import Registry
+from alfred.core.state import StateStore
 from alfred.skills.email_imap import EmailConfig
 from alfred.speech.encode import OpusEncodingTTS
 from alfred.speech.stt_whisper import WhisperSTT
@@ -18,7 +20,9 @@ from alfred.testing import FakeTool
 from alfred.wiring import (
     check_setup,
     describe,
+    escalation_policy,
     load_settings_or_exit,
+    make_escalation,
     make_voice,
     monitor_config,
     orchestrator_config,
@@ -29,6 +33,8 @@ from alfred.wiring import (
     unknown_domains,
     write_example_config,
 )
+
+NTFY_ENV = {"ALFRED_NTFY_TOPIC": "alfred-" + "x" * 22}
 
 GOOD_ENV = {
     "ALFRED_IMAP_HOST": "imap.gmail.com", "ALFRED_IMAP_USER": "me@gmail.com", "ALFRED_IMAP_PASSWORD": "pw",
@@ -93,6 +99,61 @@ class Builders(unittest.TestCase):
         registry.register(FakeTool("email.read", domain="email"))
         c = cfg({"autonomy": {"domains": {"email": "full_auto", "calender": "full_auto"}}})
         self.assertEqual(unknown_domains(c, registry), ["calender"])
+
+
+class Escalation(unittest.TestCase):
+    def test_minutes_become_seconds_and_everything_is_carried_over(self):
+        c = cfg({"escalation": {"enabled": True, "page_after_minutes": 3, "repeat_every_minutes": 2, "max_pages": 4,
+                                "max_pages_per_hour": 9, "max_pages_per_day": 20, "quiet_hours": "22:00-07:00",
+                                "message": "Hi.", "for_approvals": True, "approval_page_after_minutes": 1,
+                                "approval_message": "Approve."},
+                 "limits": {"approval_timeout_seconds": 600}})
+        p = escalation_policy(c)
+        self.assertEqual((p.page_after_s, p.repeat_every_s, p.max_pages, p.max_per_hour, p.max_per_day),
+                         (180.0, 120.0, 4, 9, 20))
+        self.assertEqual((p.quiet_hours, p.message, p.for_approvals, p.approval_page_after_s, p.approval_message),
+                         ((time(22, 0), time(7, 0)), "Hi.", True, 60.0, "Approve."))
+
+    def test_with_escalation_off_the_channel_is_returned_untouched(self):
+        marker = object()
+        channel, escalator = make_escalation(cfg(), marker, StateStore())
+        self.assertIs(channel, marker)
+        self.assertIsNone(escalator)
+
+    def test_with_escalation_on_the_channel_is_wrapped(self):
+        class Inner:
+            name = "inner"
+        channel, escalator = make_escalation(cfg({"escalation": {"enabled": True}}), Inner(), StateStore(), NTFY_ENV)
+        self.assertIsInstance(channel, EscalatingChannel)
+        self.assertIsInstance(escalator, Escalator)
+        self.assertEqual(channel.name, "inner")
+
+    def test_incomplete_ntfy_settings_are_an_error_not_silently_no_alarms(self):
+        with self.assertRaises(ValueError) as cm:
+            make_escalation(cfg({"escalation": {"enabled": True}}), object(), StateStore(), {})
+        self.assertIn("ALFRED_NTFY_TOPIC", str(cm.exception))
+
+    def test_a_pager_can_be_injected_for_tests_and_other_alert_services(self):
+        pager = object()
+        _, escalator = make_escalation(cfg({"escalation": {"enabled": True}}), object(), StateStore(), {}, pager)
+        self.assertIs(escalator._pager, pager)
+
+    def test_describe_mentions_escalation(self):
+        self.assertIn("Escalation: off", describe(cfg(), None))
+        text = describe(cfg({"escalation": {"enabled": True, "quiet_hours": "22:00-07:00"}}), None)
+        for expected in ("Escalation: ENABLED (ntfy)", "within 5 min", "every 2 min up to 5 times", "15/hour and 40/day",
+                         "quiet hours: 22:00-07:00", "approvals: no"):
+            self.assertIn(expected, text)
+
+    def test_check_setup_looks_for_the_topic_only_when_escalation_is_on(self):
+        self.assertEqual(check_setup(cfg(), GOOD_ENV), [])
+        found = check_setup(cfg({"escalation": {"enabled": True}}), GOOD_ENV)
+        self.assertTrue(any(p.startswith("Escalation:") and "ALFRED_NTFY_TOPIC" in p for p in found))
+        self.assertEqual(check_setup(cfg({"escalation": {"enabled": True}}), {**GOOD_ENV, **NTFY_ENV}), [])
+
+    def test_a_guessable_topic_on_the_public_server_is_caught_by_check_setup(self):
+        bad = {**GOOD_ENV, "ALFRED_NTFY_TOPIC": "alerts"}
+        self.assertTrue(any("guessable" in p for p in check_setup(cfg({"escalation": {"enabled": True}}), bad)))
 
 
 class Describe(unittest.TestCase):

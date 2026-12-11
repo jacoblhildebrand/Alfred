@@ -50,6 +50,25 @@ signature = ""                           # text under replies; use triple quotes
 [telegram]
 drop_backlog_on_start = true             # ignore messages sent while Alfred was switched off
 
+[escalation]
+# When an urgent alert goes unseen, set off a loud alarm on your phone through ntfy (free and
+# open source; see the README). The alarm repeats until you tap "Got it" (or reply) in Telegram.
+# Which topic/server to use goes in environment variables, not here:
+#   ALFRED_NTFY_TOPIC (required) / ALFRED_NTFY_SERVER (default https://ntfy.sh) / ALFRED_NTFY_TOKEN (optional)
+# Set it up and test it with: py alert_setup.py
+enabled = false
+method = "ntfy"
+page_after_minutes = 5                   # alarm if the urgent alert hasn't been acknowledged by then
+repeat_every_minutes = 2                 # then repeat this often...
+max_pages = 5                            # ...up to this many alarms in total
+max_pages_per_hour = 15                  # hard limits
+max_pages_per_day = 40
+# quiet_hours = "22:00-07:00"            # never set off alarms during these hours
+message = "Alfred: you have an urgent message. Open Telegram."    # what the alarm says; keep it free of private details
+for_approvals = false                    # also alarm when an approval request goes unanswered
+approval_page_after_minutes = 2          # must be shorter than limits.approval_timeout_seconds
+approval_message = "Alfred needs your approval. Open Telegram."
+
 [voice]
 # stt_model = "small"                    # understand voice notes (a faster-whisper model name)
 stt_device = "auto"                      # auto | cpu | cuda   (use cpu if your GPU memory is full)
